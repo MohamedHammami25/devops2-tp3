@@ -1,6 +1,8 @@
+
 name: tp3
 
 services:
+
   # ---------------- Base de données ----------------
   postgres:
     image: postgres:16-alpine
@@ -11,13 +13,15 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
-    # Pas de "ports" : la base n'est joignable que depuis les autres conteneurs
+    # Database accessible only from other containers
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
-    # ---------------- Administration de la base ----------------
+
+
+  # ---------------- Database administration ----------------
   pgadmin:
     image: dpage/pgadmin4:9
     restart: unless-stopped
@@ -25,7 +29,6 @@ services:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
       PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
-      # Écoute en IPv4 (évite un crash sur les machines où IPv6 est désactivé)
       PGADMIN_LISTEN_ADDRESS: 0.0.0.0
     volumes:
       - pgadmin-data:/var/lib/pgadmin
@@ -35,75 +38,108 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    # ---------------- CMS headless (API) ----------------
+
+
+  # ---------------- Strapi CMS / API ----------------
   strapi:
-    build: ./backend
+    build:
+      context: ./backend
     image: tp3/strapi:latest
     restart: unless-stopped
     environment:
       HOST: 0.0.0.0
       PORT: 1337
+
+      # Node.js heap memory
+      NODE_OPTIONS: "--max-old-space-size=4096"
+
+      # PostgreSQL configuration
       DATABASE_CLIENT: postgres
       DATABASE_HOST: postgres
       DATABASE_PORT: 5432
       DATABASE_NAME: ${POSTGRES_DB}
       DATABASE_USERNAME: ${POSTGRES_USER}
       DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+
+      # Strapi security secrets
       APP_KEYS: ${APP_KEYS}
       API_TOKEN_SALT: ${API_TOKEN_SALT}
       ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
       JWT_SECRET: ${JWT_SECRET}
       TRANSFER_TOKEN_SALT: ${TRANSFER_TOKEN_SALT}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+
     volumes:
       - strapi-uploads:/opt/app/public/uploads
+
     ports:
       - "${STRAPI_PORT:-1337}:1337"
+
     depends_on:
       postgres:
         condition: service_healthy
+
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1337/_health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:1337/_health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 30s
-    # ---------------- Front-end ----------------
+
+
+  # ---------------- Frontend ----------------
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
     image: tp3/frontend:latest
     restart: unless-stopped
     environment:
-      # Appel serveur à serveur : on utilise le nom du service, pas "localhost"
-      STRAPI_URL: http://strapi:1337
+         STRAPI_URL: http://strapi:1337
+         STRAPI_CLIENT_PASSWORD: ${STRAPI_CLIENT_PASSWORD}
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     depends_on:
       strapi:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 20s
 
-  # ---------------- Tests (profil "test") ----------------
+
+  # ---------------- Unit tests (test profile) ----------------
   unit:
     build:
       context: ./frontend
+      dockerfile: Dockerfile
       target: test
     image: tp3/frontend-test:latest
     profiles: ["test"]
     command: ["npm", "run", "test:unit"]
     volumes:
       - ./frontend:/app
-      # Volume anonyme : garde le node_modules de l'image au lieu de celui (absent) de l'hôte
       - /app/node_modules
 
+
+  # ---------------- Integration tests (test profile) ----------------
   integration:
     build:
       context: ./frontend
+      dockerfile: Dockerfile
       target: test
     image: tp3/frontend-test:latest
     profiles: ["test"]
@@ -117,9 +153,12 @@ services:
       strapi:
         condition: service_healthy
 
+
+  # ---------------- End-to-end tests (e2e profile) ----------------
   e2e:
     build:
       context: ./frontend
+      dockerfile: Dockerfile
       target: e2e
     image: tp3/frontend-e2e:latest
     profiles: ["e2e"]
@@ -133,38 +172,82 @@ services:
       frontend:
         condition: service_healthy
 
-  # ---------------- Qualité du code (profil "quality") ----------------
+
+ 
+  # ---------------- Code Quality: SonarQube ----------------
   sonarqube:
     image: sonarqube:26.9.0.129388-community
+    container_name: sonarqube
     profiles: ["quality"]
+    restart: unless-stopped
+
     environment:
-      # Évite l'arrêt d'Elasticsearch sur les machines où vm.max_map_count est trop bas
+      # Elasticsearch bootstrap checks
       SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+
+      # Web Server JVM
+      SONAR_WEB_JAVAADDITIONALOPTS: "-Xms256m -Xmx512m"
+
+      # Compute Engine JVM
+      SONAR_CE_JAVAADDITIONALOPTS: "-Xms256m -Xmx512m"
+
+      # Elasticsearch JVM
+      SONAR_SEARCH_JAVAADDITIONALOPTS: "-Xms512m -Xmx1024m"
+
     volumes:
       - sonar-data:/opt/sonarqube/data
       - sonar-extensions:/opt/sonarqube/extensions
       - sonar-logs:/opt/sonarqube/logs
+
     ports:
       - "${SONAR_PORT:-9000}:9000"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:9000/api/system/status | grep -q '\"status\":\"UP\"'"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
-      start_period: 60s
 
+    networks:
+      - default
+
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+      nproc:
+        soft: 4096
+        hard: 4096
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:9000/api/system/status | grep -q '\"status\":\"UP\"'"
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 120s
+
+
+  # ---------------- SonarQube Scanner ----------------
   sonar-scanner:
     image: sonarsource/sonar-scanner-cli:12.2.0.4256_8.1.0
+    container_name: sonar-scanner
     profiles: ["quality"]
+
     environment:
       SONAR_HOST_URL: http://sonarqube:9000
       SONAR_TOKEN: ${SONAR_TOKEN}
+
     volumes:
       - ./frontend:/usr/src
+
+    working_dir: /usr/src
+
     depends_on:
       sonarqube:
         condition: service_healthy
 
+    networks:
+      - default
+
+# ---------------- Persistent volumes ----------------
 volumes:
   pgdata:
   pgadmin-data:
